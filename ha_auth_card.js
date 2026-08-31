@@ -93,4 +93,6 @@ export class HomeAssistantAuthCard extends LitElement {
     }
 }
 
-customElements.define('ha-auth-card', HomeAssistantAuthCard);
+if (!customElements.get('ha-auth-card')) {
+    customElements.define('ha-auth-card', HomeAssistantAuthCard);
+}
