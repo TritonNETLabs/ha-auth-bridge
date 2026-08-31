@@ -1,9 +1,17 @@
 name: Release ha-auth-card
 
 on:
-  push:
-    tags:
-      - 'v*' # Triggers on tags like v1.0.0, v1.1.2, etc.
+  workflow_dispatch:
+    inputs:
+      release_type:
+        description: 'Release type'
+        required: true
+        default: 'patch'
+        type: choice
+        options:
+          - patch
+          - minor
+          - major
 
 permissions:
   contents: write
@@ -14,14 +22,66 @@ jobs:
     steps:
       - name: Checkout Code
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # Fetches full git history and tags
+
+      - name: Calculate Next Version
+        id: version
+        run: |
+          # Fetch all tags from origin
+          git fetch --tags
+
+          # Get latest version tag matching v*.*.*, or default to v0.0.0
+          LATEST_TAG=$(git tag -l "v*" --sort=-v:refname | head -n 1)
+          if [ -z "$LATEST_TAG" ]; then
+            LATEST_TAG="v0.0.0"
+          fi
+
+          # Strip 'v' prefix
+          VERSION=${LATEST_TAG#v}
+
+          # Split semver into components
+          IFS='.' read -r MAJOR MINOR PATCH <<< "$VERSION"
+          MAJOR=${MAJOR:-0}
+          MINOR=${MINOR:-0}
+          PATCH=${PATCH:-0}
+
+          # Increment version based on selection
+          case "${{ inputs.release_type }}" in
+            major)
+              MAJOR=$((MAJOR + 1))
+              MINOR=0
+              PATCH=0
+              ;;
+            minor)
+              MINOR=$((MINOR + 1))
+              PATCH=0
+              ;;
+            patch)
+              PATCH=$((PATCH + 1))
+              ;;
+          esac
+
+          NEW_TAG="v${MAJOR}.${MINOR}.${PATCH}"
+          echo "Next release version: ${NEW_TAG}"
+          echo "NEW_TAG=${NEW_TAG}" >> $GITHUB_OUTPUT
+
+      - name: Create and Push Git Tag
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git tag ${{ steps.version.outputs.NEW_TAG }}
+          git push origin ${{ steps.version.outputs.NEW_TAG }}
 
       - name: Create Zip Archive
         run: |
-          zip -r ha_auth_card.zip ha_auth_card.js hacs.json README.md
+          zip -r ha_auth_card.zip ha_auth_card.js hacs.json README.md || zip -r ha_auth_card.zip ha_auth_card.js hacs.json
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ steps.version.outputs.NEW_TAG }}
+          name: ${{ steps.version.outputs.NEW_TAG }}
           files: |
             ha_auth_card.js
             hacs.json
