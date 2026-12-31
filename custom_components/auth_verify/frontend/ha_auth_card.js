@@ -1,5 +1,5 @@
-// Download latest from https://cdn.jsdelivr.net/gh/lit/dist@3.1.4/core/lit-core.min.js
-import { LitElement, html, css } from "https://cdn.jsdelivr.net/gh/lit/dist@3.1.4/core/lit-core.min.js";
+// Lit 3.1.4, an unchanged copy of https://cdn.jsdelivr.net/gh/lit/dist@3.1.4/core/lit-core.min.js
+import { LitElement, html, css } from "./lit-core.min.js";
 
 const RETRY_MS = 10000;
 
@@ -117,6 +117,42 @@ function getPassKeeper(module) {
     return passKeepers.get(module);
 }
 
+/**
+ * Returns why the pass cookie cannot reach the page at this URL, or undefined if it can.
+ * The cookie needs https, and goes only to the host name that Home Assistant is opened
+ * at and its subdomains.
+ */
+function findAddressProblem(url) {
+    let page;
+    try {
+        page = new URL(url, location.href);
+    }
+    catch {
+        return undefined;  // Not an address problem
+    }
+    if (page.protocol !== "https:" && page.protocol !== "http:") {
+        return undefined;
+    }
+
+    // Browsers also allow the cookie over http on localhost
+    const isLocal = /(^|\.)localhost$/.test(page.hostname);
+    if (!window.isSecureContext) {
+        return `Home Assistant is open at ${location.origin}, which does not use https. `
+            + `This panel only works when Home Assistant is opened at an https address.`;
+    }
+    if (page.protocol !== "https:" && !isLocal) {
+        return `This panel's page, ${page.origin}, does not use https. Change the card's url to an https address.`;
+    }
+
+    // Browsers do not share cookies with the subdomains of a name without a dot
+    const host = location.hostname;
+    if (page.hostname !== host && !(host.includes(".") && page.hostname.endsWith("." + host))) {
+        return `Home Assistant is open at ${host}, but this panel's page is at ${page.hostname}. `
+            + `This panel only works when Home Assistant is opened at a full domain name that ${page.hostname} is a subdomain of.`;
+    }
+    return undefined;
+}
+
 // Older versions kept the user's Home Assistant token in this cookie
 document.cookie = `haatc=; path=/; domain=.${location.hostname}; Max-Age=0; Secure; SameSite=None`;
 
@@ -168,10 +204,19 @@ export class HomeAssistantAuthCard extends LitElement {
     }
 
     _usePass() {
+        const problem = findAddressProblem(this.config.url);
+        if (problem) {
+            this._keeper?.remove(this);
+            this._keeper = undefined;
+            this.error = problem;
+            return;
+        }
+
         const keeper = getPassKeeper(this.config.module || "grafana");
         if (keeper !== this._keeper) {
             this._keeper?.remove(this);
             this._ready = false;
+            this.error = undefined;
             this._keeper = keeper;
             keeper.add(this);
         }

@@ -23,23 +23,13 @@ class AuthVerify(HomeAssistantView):
     def __init__(self, hass: HomeAssistant, config: dict, store: PassStore) -> None:
         self.hass = hass
         self.store = store
-        self.trusted_subnet = ipaddress.ip_network(config.get("trusted_subnet"))
+        self.trusted_subnet = config["trusted_subnet"]  # Checked by CONFIG_SCHEMA
         self.modules = config.get("modules", [])
 
     async def get(self, request: web.Request, module: str):
-        # Get the original client IP from the X-Forwarded-For header
-        forwarded_for = request.headers.get("X-Forwarded-For")
-        if forwarded_for:
-            client_ip = forwarded_for.split(",")[0].strip()  # First IP in the list
-            _LOGGER.debug(f"HA_AUTH_VERIFY: Original client IP from X-Forwarded-For: {client_ip}")
-        else:
-            # Fallback to peername if X-Forwarded-For is not present
-            peername = request.transport.get_extra_info("peername")
-            if not peername:
-                _LOGGER.warning("HA_AUTH_VERIFY: Unable to get peername for request.")
-                self.drop_connection(request)
-            client_ip = peername[0]
-            _LOGGER.debug(f"HA_AUTH_VERIFY: Client IP from peername: {client_ip}")
+        # Home Assistant works this out from http.trusted_proxies. X-Forwarded-For must not
+        # be read here, because a client can put any address in it.
+        client_ip = request.remote
 
         # Check if the client IP is in the trusted subnet
         try:

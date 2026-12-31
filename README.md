@@ -43,7 +43,11 @@ auth_verify:
 | `POST /api/auth_verify/<module>/pass` | Card | Sets the pass cookie. Needs a Home Assistant login. |
 | `GET /api/auth_verify/<module>` | Middleware | Checks the pass in the `X-Auth-Verify-Pass` header. |
 
-The cookie is set for the address Home Assistant is opened at, so the target app must be on a subdomain of it. For example, Home Assistant at `ha.example.com` and Grafana at `grafana.ha.example.com`, both over HTTPS.
+`trusted_subnet` is required, and is the subnet that Traefik connects from. If it is missing or not valid, Home Assistant does not load the integration, and shows the reason in **Check configuration** and in a notification after a restart.
+
+The caller's address comes from Home Assistant, which only believes `X-Forwarded-For` when it is sent by one of the `trusted_proxies` in its `http` settings. If the middleware reaches Home Assistant through another proxy, that proxy must be listed there.
+
+The cookie is set for the address Home Assistant is opened at, so the target app must be on a subdomain of it. For example, Home Assistant at `ha.example.com` and Grafana at `grafana.ha.example.com`, both over HTTPS. At any other address, such as a plain IP address, the card shows a message that explains why the page cannot be opened.
 
 ## Authentication Card
 
@@ -59,6 +63,8 @@ module: grafana # default
 `module` is the name of the module in `configuration.yaml`.
 
 The `ha_auth_card.js` at the repo root only re-exports the card, so that existing jsDelivr imports keep working. It does not work when copied on its own.
+
+The card uses [Lit](https://lit.dev) 3.1.4, which the integration serves at `/auth_verify/lit-core.min.js`. Its licence is in `custom_components/auth_verify/frontend/lit-core.LICENSE.txt`.
 
 ## Upgrading from 2.x
 
