@@ -8,6 +8,17 @@ import (
 	"net/http"
 	"net/http/httputil"
 	"net/url"
+	"path"
+	"strings"
+)
+
+const (
+	// Cookies that carry a pass are named passCookiePrefix + module.
+	passCookiePrefix = "ha_auth_pass_"
+	// Older versions of the card kept a Home Assistant token in this cookie.
+	legacyTokenCookie = "haatc"
+	// passHeader carries the pass to the verification endpoint.
+	passHeader = "X-Auth-Verify-Pass"
 )
 
 // Config holds the plugin configuration.
@@ -28,17 +39,18 @@ func CreateConfig() *Config {
 	}
 }
 
-// BearerTokenMiddleware is a middleware for verifying tokens and injecting email.
-type BearerTokenMiddleware struct {
+// PassMiddleware checks the pass issued by Home Assistant and injects the email.
+type PassMiddleware struct {
 	next                 http.Handler
 	verificationEndpoint string
 	sourceHost           string
 	destinationHost      string
 	destinationHeader    string
+	passCookie           string
 	name                 string
 }
 
-// New creates a new BearerTokenMiddleware instance.
+// New creates a new PassMiddleware instance.
 func New(ctx context.Context, next http.Handler, config *Config, name string) (http.Handler, error) {
 	if config.SourceHost == "" || config.DestinationHost == "" {
 		return nil, fmt.Errorf("sourceHost and destinationHost are required")
@@ -47,40 +59,43 @@ func New(ctx context.Context, next http.Handler, config *Config, name string) (h
 		return nil, fmt.Errorf("verificationEndpoint is required")
 	}
 
-	return &BearerTokenMiddleware{
+	// The last part of the endpoint's path is the module, as in /api/auth_verify/grafana
+	endpoint, err := url.Parse(config.VerificationEndpoint)
+	if err != nil {
+		return nil, fmt.Errorf("verificationEndpoint is not a valid URL: %w", err)
+	}
+	module := path.Base(endpoint.Path)
+	if module == "." || module == "/" {
+		return nil, fmt.Errorf("verificationEndpoint must end with a module name")
+	}
+
+	return &PassMiddleware{
 		next:                 next,
 		verificationEndpoint: config.VerificationEndpoint,
 		sourceHost:           config.SourceHost,
 		destinationHost:      config.DestinationHost,
 		destinationHeader:    config.DestinationHeader,
+		passCookie:           passCookiePrefix + module,
 		name:                 name,
 	}, nil
 }
 
 // ServeHTTP processes the HTTP request.
-func (b *BearerTokenMiddleware) ServeHTTP(rw http.ResponseWriter, req *http.Request) {
+func (b *PassMiddleware) ServeHTTP(rw http.ResponseWriter, req *http.Request) {
 	// Check if the request is a WebSocket connection
 	if req.Header.Get("Upgrade") == "websocket" {
 		b.handleWebSocket(rw, req)
 		return
 	}
 
-	// Extract the `haatc` cookie
-	var bearerToken string
-	for _, cookie := range req.Cookies() {
-		if cookie.Name == "haatc" {
-			bearerToken = cookie.Value
-			break
-		}
-	}
-
-	if bearerToken == "" {
-		http.Error(rw, "Unauthorized: Missing Bearer Token", http.StatusUnauthorized)
+	pass := b.takePass(req)
+	if pass == "" {
+		http.Error(rw, "Unauthorized: Missing pass", http.StatusUnauthorized)
 		return
 	}
 
 	// Call the VerificationEndpoint
-	email, err := b.verifyToken(bearerToken)
+	email, err := b.verifyPass(pass)
 	if err != nil {
 		http.Error(rw, err.Error(), http.StatusUnauthorized)
 		return
@@ -116,22 +131,15 @@ func (b *BearerTokenMiddleware) ServeHTTP(rw http.ResponseWriter, req *http.Requ
 }
 
 // handleWebSocket handles WebSocket connections.
-func (b *BearerTokenMiddleware) handleWebSocket(rw http.ResponseWriter, req *http.Request) {
-	// Verify the token as in the standard request
-	var bearerToken string
-	for _, cookie := range req.Cookies() {
-		if cookie.Name == "haatc" {
-			bearerToken = cookie.Value
-			break
-		}
-	}
-
-	if bearerToken == "" {
-		http.Error(rw, "Unauthorized: Missing Bearer Token", http.StatusUnauthorized)
+func (b *PassMiddleware) handleWebSocket(rw http.ResponseWriter, req *http.Request) {
+	// Verify the pass as in the standard request
+	pass := b.takePass(req)
+	if pass == "" {
+		http.Error(rw, "Unauthorized: Missing pass", http.StatusUnauthorized)
 		return
 	}
 
-	email, err := b.verifyToken(bearerToken)
+	email, err := b.verifyPass(pass)
 	if err != nil {
 		http.Error(rw, err.Error(), http.StatusUnauthorized)
 		return
@@ -157,15 +165,46 @@ func (b *BearerTokenMiddleware) handleWebSocket(rw http.ResponseWriter, req *htt
 	proxy.ServeHTTP(rw, req)
 }
 
-// verifyToken sends the Bearer token to the VerificationEndpoint (GET) and extracts the email.
-func (b *BearerTokenMiddleware) verifyToken(token string) (string, error) {
+// takePass returns the pass from the request's cookies. It removes every pass, and
+// any Home Assistant token left by an older card, so the target app never sees them.
+func (b *PassMiddleware) takePass(req *http.Request) string {
+	var pass string
+	var kept []string
+	for _, line := range req.Header["Cookie"] {
+		for _, pair := range strings.Split(line, ";") {
+			pair = strings.TrimSpace(pair)
+			if pair == "" {
+				continue
+			}
+			name, value := pair, ""
+			if i := strings.Index(pair, "="); i >= 0 {
+				name, value = strings.TrimSpace(pair[:i]), strings.TrimSpace(pair[i+1:])
+			}
+			if name == b.passCookie && pass == "" {
+				pass = value
+			}
+			if name != legacyTokenCookie && !strings.HasPrefix(name, passCookiePrefix) {
+				kept = append(kept, pair)
+			}
+		}
+	}
+
+	req.Header.Del("Cookie")
+	if len(kept) > 0 {
+		req.Header.Set("Cookie", strings.Join(kept, "; "))
+	}
+	return pass
+}
+
+// verifyPass sends the pass to the VerificationEndpoint (GET) and extracts the email.
+func (b *PassMiddleware) verifyPass(pass string) (string, error) {
 	client := &http.Client{}
 	req, err := http.NewRequest("GET", b.verificationEndpoint, nil)
 	if err != nil {
 		return "", fmt.Errorf("failed to create request: %w", err)
 	}
 
-	req.Header.Set("Authorization", fmt.Sprintf("Bearer %s", token))
+	req.Header.Set(passHeader, pass)
 
 	resp, err := client.Do(req)
 	if err != nil {

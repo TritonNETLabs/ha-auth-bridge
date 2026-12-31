@@ -16,10 +16,13 @@ Traefik needs the plugin files at the repo root, and Home Assistant needs the in
 
 ## How it works
 
-1. The card copies the user's Home Assistant access token into the `haatc` cookie and shows the target app in an iframe.
-2. The middleware reads that cookie on each request and sends the token to the verify endpoint in Home Assistant.
-3. Home Assistant checks the token. The integration checks that the caller is in the trusted subnet, then returns the email address configured for the requested module.
-4. The middleware passes that email address to the target app in a request header.
+1. The card asks the integration for a pass, using the user's normal Home Assistant login, and shows the target app in an iframe.
+2. The integration creates a random pass for one module, valid for 10 minutes. Home Assistant sets it as the `ha_auth_pass_<module>` cookie, which is `HttpOnly`, `Secure` and `SameSite=Strict`. The card renews it every 5 minutes while the dashboard is open.
+3. The middleware takes the pass out of each request and sends it to the integration. The target app never receives it.
+4. The integration checks that the caller is in the trusted subnet and that the pass is valid, then returns the email address configured for the module.
+5. The middleware passes that email address to the target app in a request header.
+
+A pass is not a Home Assistant token and cannot be used to sign in to Home Assistant. It stops working when its user logs out or is disabled, and when Home Assistant restarts. Open dashboards then fetch a new one and reload their panels. An invalid pass does not count as a failed Home Assistant login.
 
 The email address is set per module, so every Home Assistant user reaches the target app as the same account.
 
@@ -35,7 +38,12 @@ auth_verify:
       email: viewer@example.com
 ```
 
-The endpoint is `/api/auth_verify/<module>`.
+| Endpoint | Used by | Purpose |
+| --- | --- | --- |
+| `POST /api/auth_verify/<module>/pass` | Card | Sets the pass cookie. Needs a Home Assistant login. |
+| `GET /api/auth_verify/<module>` | Middleware | Checks the pass in the `X-Auth-Verify-Pass` header. |
+
+The cookie is set for the address Home Assistant is opened at, so the target app must be on a subdomain of it. For example, Home Assistant at `ha.example.com` and Grafana at `grafana.ha.example.com`, both over HTTPS.
 
 ## Authentication Card
 
@@ -45,9 +53,16 @@ The integration serves the card at `/auth_verify/ha_auth_card.js`. Add that URL 
 type: custom:ha-auth-card
 url: https://grafana.example.com/d-solo/...
 css: "height: 400px"
+module: grafana # default
 ```
 
+`module` is the name of the module in `configuration.yaml`.
+
 The `ha_auth_card.js` at the repo root only re-exports the card, so that existing jsDelivr imports keep working. It does not work when copied on its own.
+
+## Upgrading from 2.x
+
+The card, middleware and integration must be updated together, because older versions passed the Home Assistant token itself. Panels do not load while the versions differ. The middleware's own settings are unchanged.
 
 ## Authentication Middleware (Traefik plugin)
 
@@ -75,6 +90,8 @@ spec:
       destinationHost: "https://grafana.example.com"
       destinationHeader: "X-authentik-email" # default
 ```
+
+The last part of `verificationEndpoint` is the module name, which also selects the cookie to read.
 
 ## History
 

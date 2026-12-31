@@ -4,17 +4,25 @@ from aiohttp import web
 from homeassistant.components.http.view import HomeAssistantView
 from homeassistant.core import HomeAssistant
 
+from .passes import PassStore
+
 # Initialize a logger for this component
 _LOGGER = logging.getLogger(__name__)
+
+PASS_HEADER = "X-Auth-Verify-Pass"
 
 
 class AuthVerify(HomeAssistantView):
     url = "/api/auth_verify/{module}"  # Dynamic route with a path parameter
     name = "api:auth_verify"
-    requires_auth = True
+    # Only a pass is accepted here, never a Home Assistant token. Home Assistant's own
+    # login check is off so that a bad pass is not counted as a failed login from
+    # Traefik, which could get Traefik's address banned.
+    requires_auth = False
 
-    def __init__(self, hass: HomeAssistant, config: dict) -> None:
+    def __init__(self, hass: HomeAssistant, config: dict, store: PassStore) -> None:
         self.hass = hass
+        self.store = store
         self.trusted_subnet = ipaddress.ip_network(config.get("trusted_subnet"))
         self.modules = config.get("modules", [])
 
@@ -42,6 +50,11 @@ class AuthVerify(HomeAssistantView):
         except ValueError as e:
             _LOGGER.error(f"HA_AUTH_VERIFY: Invalid client IP: {client_ip}, Error: {e}")
             self.drop_connection(request)
+
+        # Return the refusal instead of raising it, because Home Assistant counts a
+        # raised HTTPUnauthorized as a failed login
+        if not self.store.is_valid(request.headers.get(PASS_HEADER, ""), module):
+            return web.json_response({"error": "invalid or expired pass"}, status=403)
 
         # Look up the email for the given module
         email = next((item["email"] for item in self.modules if item["module"] == module), None)
