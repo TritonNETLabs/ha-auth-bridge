@@ -28,7 +28,12 @@ The email address is set per module, so every Home Assistant user reaches the ta
 
 ## Authentication Verify (Home Assistant integration)
 
-Copy `custom_components/auth_verify` into Home Assistant's `custom_components` folder, then add this to `configuration.yaml` and restart:
+Install it in one of these ways:
+
+- **HACS:** add this repo as a custom repository of type Integration, then download it. This works for version 3.0.0 and later.
+- **By hand:** extract `auth_verify.zip` from the [latest release](https://github.com/TritonNETLabs/ha-auth-bridge/releases/latest) into `custom_components/auth_verify` in Home Assistant's configuration folder.
+
+Then add this to `configuration.yaml` and restart:
 
 ```yaml
 auth_verify:
@@ -75,7 +80,7 @@ The card, middleware and integration must be updated together, because older ver
 
 ## Authentication Middleware (Traefik plugin)
 
-To run it as a local plugin, put `main.go`, `go.mod` and `.traefik.yml` in `plugins-local/src/github.com/TritonNETLabs/ha-auth-bridge/` and add this to Traefik's static configuration:
+To run it as a local plugin, extract `traefik-plugin.zip` from the same release as the integration into `plugins-local/src/github.com/TritonNETLabs/ha-auth-bridge/`. It contains `main.go`, `go.mod` and `.traefik.yml`. Then add this to Traefik's static configuration:
 
 ```yaml
 experimental:
@@ -109,6 +114,12 @@ The last part of `verificationEndpoint` is the module name, which also selects t
 If Home Assistant cannot be reached or does not answer within 5 seconds, the request is refused with status 503. Visitors see a plain message, and the reason is in Traefik's log.
 
 Headers from the browser that could identify a user to the target app are removed, such as `Authorization`, `Role` and `X-authentik-*`. The full list is `defaultRemoved` in `main.go`. API tokens therefore do not work through this middleware, unless `keepHeaders` lets their header through. Only list a header there if the target app does not trust it to say who the user is. `removeHeaders` removes more headers. In both, a name can end with `*` to match every header that starts with it. The browser can never set `destinationHeader` itself.
+
+## Releases
+
+Run the **Release ha-auth-bridge** workflow on GitHub. Each release contains `auth_verify.zip`, which is the integration with the card, and `traefik-plugin.zip`.
+
+The major and minor version are set by `MAJOR` and `MINOR` at the top of `.github/workflows/release.yml`. The patch version is one higher than the last release with the same major and minor version, or 0 if there is none. The workflow writes the version into the integration's `manifest.json` inside the zip, so the `0.0.0` in the repo never needs changing.
 
 ## History
 

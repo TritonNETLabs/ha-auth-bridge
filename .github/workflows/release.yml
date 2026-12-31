@@ -2,16 +2,12 @@ name: Release ha-auth-bridge
 
 on:
   workflow_dispatch:
-    inputs:
-      release_type:
-        description: 'Release type'
-        required: true
-        default: 'patch'
-        type: choice
-        options:
-          - patch
-          - minor
-          - major
+
+# The first two parts of the version. Change them here before a minor or major release.
+# The last part counts up by itself, and starts again at 0 when these change.
+env:
+  MAJOR: 3
+  MINOR: 0
 
 permissions:
   contents: write
@@ -28,43 +24,28 @@ jobs:
       - name: Calculate Next Version
         id: version
         run: |
-          # Fetch all tags from origin
-          git fetch --tags
+          # The highest patch number already released for this major and minor version.
+          # Tags from the old repos start with their repo name, so they do not match.
+          LAST_PATCH=$(git tag -l "v${MAJOR}.${MINOR}.*" | sed -nE 's/^v[0-9]+\.[0-9]+\.([0-9]+)$/\1/p' | sort -n | tail -n 1)
+          VERSION="${MAJOR}.${MINOR}.$((${LAST_PATCH:--1} + 1))"
 
-          # Get latest version tag matching v*.*.*, or default to v0.0.0
-          LATEST_TAG=$(git tag -l "v*" --sort=-v:refname | head -n 1)
-          if [ -z "$LATEST_TAG" ]; then
-            LATEST_TAG="v0.0.0"
-          fi
+          echo "Next release version: v${VERSION}"
+          echo "VERSION=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "NEW_TAG=v${VERSION}" >> "$GITHUB_OUTPUT"
 
-          # Strip 'v' prefix
-          VERSION=${LATEST_TAG#v}
+      - name: Create Zip Archives
+        env:
+          VERSION: ${{ steps.version.outputs.VERSION }}
+        run: |
+          # Home Assistant shows the version from manifest.json, so set it to the release version
+          MANIFEST=custom_components/auth_verify/manifest.json
+          jq --arg version "$VERSION" '.version = $version' "$MANIFEST" > manifest.tmp
+          mv manifest.tmp "$MANIFEST"
 
-          # Split semver into components
-          IFS='.' read -r MAJOR MINOR PATCH <<< "$VERSION"
-          MAJOR=${MAJOR:-0}
-          MINOR=${MINOR:-0}
-          PATCH=${PATCH:-0}
+          # HACS extracts this zip straight into custom_components/auth_verify
+          (cd custom_components/auth_verify && zip -r "$GITHUB_WORKSPACE/auth_verify.zip" .)
 
-          # Increment version based on selection
-          case "${{ inputs.release_type }}" in
-            major)
-              MAJOR=$((MAJOR + 1))
-              MINOR=0
-              PATCH=0
-              ;;
-            minor)
-              MINOR=$((MINOR + 1))
-              PATCH=0
-              ;;
-            patch)
-              PATCH=$((PATCH + 1))
-              ;;
-          esac
-
-          NEW_TAG="v${MAJOR}.${MINOR}.${PATCH}"
-          echo "Next release version: ${NEW_TAG}"
-          echo "NEW_TAG=${NEW_TAG}" >> $GITHUB_OUTPUT
+          zip traefik-plugin.zip main.go go.mod .traefik.yml
 
       - name: Create and Push Git Tag
         run: |
@@ -73,19 +54,15 @@ jobs:
           git tag ${{ steps.version.outputs.NEW_TAG }}
           git push origin ${{ steps.version.outputs.NEW_TAG }}
 
-      - name: Create Zip Archive
-        run: |
-          zip -j ha_auth_card.zip custom_components/auth_verify/frontend/* hacs.json README.md
-
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.version.outputs.NEW_TAG }}
           name: ${{ steps.version.outputs.NEW_TAG }}
           files: |
-            custom_components/auth_verify/frontend/*
-            hacs.json
-            ha_auth_card.zip
+            auth_verify.zip
+            traefik-plugin.zip
+          fail_on_unmatched_files: true
           generate_release_notes: true
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
