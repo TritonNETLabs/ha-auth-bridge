@@ -34,7 +34,7 @@ Copy `custom_components/auth_verify` into Home Assistant's `custom_components` f
 auth_verify:
   trusted_subnet: 10.0.0.0/8
   modules:
-    - module: grafana
+    - module: myapp
       email: viewer@example.com
 ```
 
@@ -47,7 +47,7 @@ auth_verify:
 
 The caller's address comes from Home Assistant, which only believes `X-Forwarded-For` when it is sent by one of the `trusted_proxies` in its `http` settings. If the middleware reaches Home Assistant through another proxy, that proxy must be listed there.
 
-The cookie is set for the address Home Assistant is opened at, so the target app must be on a subdomain of it. For example, Home Assistant at `ha.example.com` and Grafana at `grafana.ha.example.com`, both over HTTPS. At any other address, such as a plain IP address, the card shows a message that explains why the page cannot be opened.
+The cookie is set for the address Home Assistant is opened at, so the target app must be on a subdomain of it. For example, Home Assistant at `ha.example.com` and the target app at `myapp.ha.example.com`, both over HTTPS. At any other address, such as a plain IP address, the card shows a message that explains why the page cannot be opened.
 
 ## Authentication Card
 
@@ -55,12 +55,12 @@ The integration serves the card at `/auth_verify/ha_auth_card.js`. Add that URL 
 
 ```yaml
 type: custom:ha-auth-card
-url: https://grafana.example.com/d-solo/...
+url: https://myapp.ha.example.com/
 css: "height: 400px"
-module: grafana # default
+module: myapp
 ```
 
-`module` is the name of the module in `configuration.yaml`.
+`module` is required, and is the name of the module in `configuration.yaml`.
 
 The `ha_auth_card.js` at the repo root only re-exports the card, so that existing jsDelivr imports keep working. It does not work when copied on its own.
 
@@ -68,7 +68,10 @@ The card uses [Lit](https://lit.dev) 3.1.4, which the integration serves at `/au
 
 ## Upgrading from 2.x
 
-The card, middleware and integration must be updated together, because older versions passed the Home Assistant token itself. Panels do not load while the versions differ. The middleware's own settings are unchanged.
+The card, middleware and integration must be updated together, because older versions passed the Home Assistant token itself. Panels do not load while the versions differ. Two settings that used to have a default are now required:
+
+- The card needs `module`. It used to be `grafana`.
+- The middleware needs `destinationHeader`. It used to be `X-authentik-email`.
 
 ## Authentication Middleware (Traefik plugin)
 
@@ -91,17 +94,21 @@ metadata:
 spec:
   plugin:
     ha-auth-middleware:
-      verificationEndpoint: "http://home-assistant/api/auth_verify/grafana"
-      sourceHost: "https://grafana.ha.example.com"
-      destinationHost: "https://grafana.example.com"
-      destinationHeader: "X-authentik-email" # default
+      verificationEndpoint: "http://home-assistant/api/auth_verify/myapp"
+      sourceHost: "https://myapp.ha.example.com"
+      destinationHost: "https://myapp.example.com"
+      destinationHeader: "X-User-Email"
+      # keepHeaders: ["Authorization"] # optional, see below
+      # removeHeaders: ["X-Tenant-*"] # optional
 ```
+
+`destinationHeader` is required. It is the header in which the target app expects the user's email address.
 
 The last part of `verificationEndpoint` is the module name, which also selects the cookie to read.
 
 If Home Assistant cannot be reached or does not answer within 5 seconds, the request is refused with status 503. Visitors see a plain message, and the reason is in Traefik's log.
 
-Headers from the browser that could identify a user to the target app are removed, such as `Authorization`, `Role` and `X-authentik-*`. API tokens therefore do not work through this middleware.
+Headers from the browser that could identify a user to the target app are removed, such as `Authorization`, `Role` and `X-authentik-*`. The full list is `defaultRemoved` in `main.go`. API tokens therefore do not work through this middleware, unless `keepHeaders` lets their header through. Only list a header there if the target app does not trust it to say who the user is. `removeHeaders` removes more headers. In both, a name can end with `*` to match every header that starts with it. The browser can never set `destinationHeader` itself.
 
 ## History
 

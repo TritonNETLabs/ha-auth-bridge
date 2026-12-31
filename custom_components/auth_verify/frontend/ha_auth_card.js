@@ -4,7 +4,7 @@ import { LitElement, html, css } from "./lit-core.min.js";
 const RETRY_MS = 10000;
 
 /**
- * Keeps a pass for one module, such as Grafana, in the browser while any card needs it.
+ * Keeps a pass for one module, which is one embedded app, in the browser while any card needs it.
  * The pass is an HttpOnly cookie set by Home Assistant, so this code never sees it.
  */
 class PassKeeper {
@@ -204,7 +204,10 @@ export class HomeAssistantAuthCard extends LitElement {
     }
 
     _usePass() {
-        const problem = findAddressProblem(this.config.url);
+        const module = this.config.module;
+        const problem = module
+            ? findAddressProblem(this.config.url)
+            : "This card has no module set. Set it to the name of a module in Home Assistant's auth_verify configuration.";
         if (problem) {
             this._keeper?.remove(this);
             this._keeper = undefined;
@@ -212,7 +215,7 @@ export class HomeAssistantAuthCard extends LitElement {
             return;
         }
 
-        const keeper = getPassKeeper(this.config.module || "grafana");
+        const keeper = getPassKeeper(module);
         if (keeper !== this._keeper) {
             this._keeper?.remove(this);
             this._ready = false;

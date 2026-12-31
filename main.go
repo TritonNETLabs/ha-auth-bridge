@@ -35,10 +35,10 @@ const (
 // errRefused means Home Assistant answered that the pass is not valid.
 var errRefused = errors.New("pass refused")
 
-// identityHeaders are the headers that sign-in proxies use to tell an app who the user
+// defaultRemoved are the headers that sign-in proxies use to tell an app who the user
 // is, and those that carry a login of their own. Only this plugin may identify the user,
-// so they are removed from what the browser sends.
-var identityHeaders = map[string]bool{
+// so they are removed from what the browser sends, unless keepHeaders lists them.
+var defaultRemoved = headerSet{names: map[string]bool{
 	"authorization":       true,
 	"proxy-authorization": true,
 	"x-access-token":      true,
@@ -60,17 +60,65 @@ var identityHeaders = map[string]bool{
 	"x-forwarded-groups":             true,
 	"x-forwarded-preferred-username": true,
 	"x-forwarded-user":               true,
+},
+	// These cover the sign-in proxies that use many headers
+	prefixes: []string{"remote-", "x-auth-request-", "x-authentik-", "x-webauth-"},
 }
 
-// identityHeaderPrefixes cover the sign-in proxies that use many headers.
-var identityHeaderPrefixes = []string{"remote-", "x-auth-request-", "x-authentik-", "x-webauth-"}
+// headerSet is a set of header names, as normalized by headerName.
+type headerSet struct {
+	names    map[string]bool
+	prefixes []string
+}
+
+// headerName returns the form in which header names are compared. Some apps read X_Name
+// and X-Name as the same header.
+func headerName(name string) string {
+	return strings.ReplaceAll(strings.ToLower(strings.TrimSpace(name)), "_", "-")
+}
+
+// newHeaderSet reads header names from the configuration. A name that ends with *
+// stands for every header that starts with the part before it.
+func newHeaderSet(setting string, names []string) (headerSet, error) {
+	set := headerSet{names: make(map[string]bool)}
+	for _, name := range names {
+		normalized := headerName(name)
+		prefix := strings.TrimSuffix(normalized, "*")
+		if prefix == "" || strings.Contains(prefix, "*") {
+			return set, fmt.Errorf("%s: %q is not a header name, or the start of one followed by *", setting, name)
+		}
+		if prefix != normalized {
+			set.prefixes = append(set.prefixes, prefix)
+		} else {
+			set.names[normalized] = true
+		}
+	}
+	return set, nil
+}
+
+func (s headerSet) contains(name string) bool {
+	if s.names[name] {
+		return true
+	}
+	for _, prefix := range s.prefixes {
+		if strings.HasPrefix(name, prefix) {
+			return true
+		}
+	}
+	return false
+}
 
 // Config holds the plugin configuration.
 type Config struct {
 	VerificationEndpoint string `json:"verificationEndpoint"`
 	SourceHost           string `json:"sourceHost"`
 	DestinationHost      string `json:"destinationHost"`
-	DestinationHeader    string `json:"destinationHeader"`
+	// DestinationHeader tells the target app the user's email.
+	DestinationHeader string `json:"destinationHeader"`
+	// KeepHeaders are let through from the browser although they are removed by default.
+	KeepHeaders []string `json:"keepHeaders"`
+	// RemoveHeaders are removed as well as the default ones.
+	RemoveHeaders []string `json:"removeHeaders"`
 }
 
 // CreateConfig initializes the Config with default values.
@@ -96,6 +144,8 @@ type PassMiddleware struct {
 	sourceHost           string
 	destinationHost      string
 	destinationHeader    string
+	keepHeaders          headerSet
+	removeHeaders        headerSet
 	passCookie           string
 	name                 string
 	client               *http.Client
@@ -112,8 +162,19 @@ func New(ctx context.Context, next http.Handler, config *Config, name string) (h
 	if config.VerificationEndpoint == "" {
 		return nil, fmt.Errorf("verificationEndpoint is required")
 	}
+	if config.DestinationHeader == "" {
+		return nil, fmt.Errorf("destinationHeader is required")
+	}
+	keepHeaders, err := newHeaderSet("keepHeaders", config.KeepHeaders)
+	if err != nil {
+		return nil, err
+	}
+	removeHeaders, err := newHeaderSet("removeHeaders", config.RemoveHeaders)
+	if err != nil {
+		return nil, err
+	}
 
-	// The last part of the endpoint's path is the module, as in /api/auth_verify/grafana
+	// The last part of the endpoint's path is the module, as in /api/auth_verify/myapp
 	endpoint, err := url.Parse(config.VerificationEndpoint)
 	if err != nil {
 		return nil, fmt.Errorf("verificationEndpoint is not a valid URL: %w", err)
@@ -129,6 +190,8 @@ func New(ctx context.Context, next http.Handler, config *Config, name string) (h
 		sourceHost:           config.SourceHost,
 		destinationHost:      config.DestinationHost,
 		destinationHeader:    config.DestinationHeader,
+		keepHeaders:          keepHeaders,
+		removeHeaders:        removeHeaders,
 		passCookie:           passCookiePrefix + module,
 		name:                 name,
 		client:               &http.Client{Timeout: verifyTimeout},
@@ -156,15 +219,8 @@ func (b *PassMiddleware) ServeHTTP(rw http.ResponseWriter, req *http.Request) {
 		b.remember(pass, email)
 	}
 
-	var destHeader string
-	if b.destinationHeader != "" {
-		destHeader = b.destinationHeader
-	} else {
-		destHeader = "X-authentik-email"
-	}
-
-	removeIdentityHeaders(req.Header)
-	req.Header.Set(destHeader, email)
+	b.removeIdentityHeaders(req.Header)
+	req.Header.Set(b.destinationHeader, email)
 
 	// Update the host if it matches the source host
 	sourceURL, err := url.Parse(b.sourceHost)
@@ -208,15 +264,13 @@ func (b *PassMiddleware) refuse(rw http.ResponseWriter, req *http.Request, err e
 }
 
 // removeIdentityHeaders deletes the headers that could tell the target app who the user is.
-func removeIdentityHeaders(header http.Header) {
+func (b *PassMiddleware) removeIdentityHeaders(header http.Header) {
+	destination := headerName(b.destinationHeader)
 	for key := range header {
-		// Some apps read X_Name and X-Name as the same header
-		name := strings.ReplaceAll(strings.ToLower(key), "_", "-")
-		remove := identityHeaders[name]
-		for _, prefix := range identityHeaderPrefixes {
-			remove = remove || strings.HasPrefix(name, prefix)
-		}
-		if remove {
+		name := headerName(key)
+		// The destination header may only come from this plugin, whatever keepHeaders says
+		if name == destination || b.removeHeaders.contains(name) ||
+			(defaultRemoved.contains(name) && !b.keepHeaders.contains(name)) {
 			delete(header, key)
 		}
 	}

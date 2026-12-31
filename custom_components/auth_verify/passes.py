@@ -1,4 +1,4 @@
-"""Short-lived passes that let a browser open one module, such as Grafana.
+"""Short-lived passes that let a browser open one module, which is one embedded app.
 
 A pass is a random string. It is not a Home Assistant token, so it cannot be
 used to sign in to Home Assistant.
@@ -81,7 +81,7 @@ class AuthPass(HomeAssistantView):
             {"expires_in": PASS_LIFETIME, "instance": self.store.instance},
             headers={"Cache-Control": "no-store"},
         )
-        # The domain also covers subdomains, so grafana.ha.example.com receives the
+        # The domain also covers subdomains, so app.ha.example.com receives the
         # cookie when Home Assistant is opened at ha.example.com.
         response.set_cookie(
             COOKIE_PREFIX + module,

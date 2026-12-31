@@ -18,7 +18,7 @@ import (
 const goodPass = "good-pass"
 
 // newTestMiddleware returns the middleware and the request that reached the target app, if any.
-func newTestMiddleware(t *testing.T) (http.Handler, func() *http.Request) {
+func newTestMiddleware(t *testing.T, changes ...func(*Config)) (http.Handler, func() *http.Request) {
 	t.Helper()
 
 	verify := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, req *http.Request) {
@@ -34,9 +34,13 @@ func newTestMiddleware(t *testing.T) (http.Handler, func() *http.Request) {
 	t.Cleanup(verify.Close)
 
 	config := CreateConfig()
-	config.VerificationEndpoint = verify.URL + "/api/auth_verify/grafana"
-	config.SourceHost = "https://grafana.ha.example.com"
-	config.DestinationHost = "https://grafana.example.com"
+	config.VerificationEndpoint = verify.URL + "/api/auth_verify/app"
+	config.SourceHost = "https://app.ha.example.com"
+	config.DestinationHost = "https://app.example.com"
+	config.DestinationHeader = "X-authentik-email"
+	for _, change := range changes {
+		change(config)
+	}
 
 	var reached *http.Request
 	next := http.HandlerFunc(func(_ http.ResponseWriter, req *http.Request) { reached = req })
@@ -55,22 +59,22 @@ func TestCookies(t *testing.T) {
 		forwarded string
 	}{
 		{"no cookie", nil, false, ""},
-		{"valid pass", []string{"ha_auth_pass_grafana=good-pass"}, true, ""},
-		{"wrong pass", []string{"ha_auth_pass_grafana=bad"}, false, ""},
+		{"valid pass", []string{"ha_auth_pass_app=good-pass"}, true, ""},
+		{"wrong pass", []string{"ha_auth_pass_app=bad"}, false, ""},
 		{"pass for another module", []string{"ha_auth_pass_other=good-pass"}, false, ""},
 		{"Home Assistant token in the old cookie", []string{"haatc=good-pass"}, false, ""},
 		{
 			"other cookies are kept as they were",
-			[]string{`a="x y"; haatc=token; ha_auth_pass_grafana=good-pass; ha_auth_pass_other=p`, "grafana_session=s=1"},
+			[]string{`a="x y"; haatc=token; ha_auth_pass_app=good-pass; ha_auth_pass_other=p`, "app_session=s=1"},
 			true,
-			`a="x y"; grafana_session=s=1`,
+			`a="x y"; app_session=s=1`,
 		},
 	}
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			handler, reached := newTestMiddleware(t)
-			req := httptest.NewRequest(http.MethodGet, "https://grafana.ha.example.com/", nil)
+			req := httptest.NewRequest(http.MethodGet, "https://app.ha.example.com/", nil)
 			req.Header["Cookie"] = test.cookies
 			req.Header.Set("X-authentik-email", "admin@example.com")
 			rw := httptest.NewRecorder()
@@ -91,7 +95,7 @@ func TestCookies(t *testing.T) {
 			if got := reached().Header.Get("Cookie"); got != test.forwarded {
 				t.Errorf("forwarded cookies = %q, want %q", got, test.forwarded)
 			}
-			if reached().Host != "grafana.example.com" {
+			if reached().Host != "app.example.com" {
 				t.Errorf("host = %q", reached().Host)
 			}
 		})
@@ -107,19 +111,19 @@ func TestWebSocket(t *testing.T) {
 		allowed bool
 		want    string
 	}{
-		{"own origin", goodPass, "websocket", "https://grafana.ha.example.com", true, "https://grafana.example.com"},
-		{"upgrade in another case", goodPass, "WebSocket", "https://grafana.ha.example.com", true, "https://grafana.example.com"},
+		{"own origin", goodPass, "websocket", "https://app.ha.example.com", true, "https://app.example.com"},
+		{"upgrade in another case", goodPass, "WebSocket", "https://app.ha.example.com", true, "https://app.example.com"},
 		{"another site's origin is kept", goodPass, "websocket", "https://evil.example", true, "https://evil.example"},
 		{"no origin", goodPass, "websocket", "", true, ""},
-		{"not a WebSocket", goodPass, "", "https://grafana.ha.example.com", true, "https://grafana.ha.example.com"},
-		{"wrong pass", "bad", "websocket", "https://grafana.ha.example.com", false, ""},
-		{"no pass", "", "websocket", "https://grafana.ha.example.com", false, ""},
+		{"not a WebSocket", goodPass, "", "https://app.ha.example.com", true, "https://app.ha.example.com"},
+		{"wrong pass", "bad", "websocket", "https://app.ha.example.com", false, ""},
+		{"no pass", "", "websocket", "https://app.ha.example.com", false, ""},
 	}
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			handler, reached := newTestMiddleware(t)
-			req := httptest.NewRequest(http.MethodGet, "https://grafana.ha.example.com/api/live/ws", nil)
+			req := httptest.NewRequest(http.MethodGet, "https://app.ha.example.com/api/live/ws", nil)
 			if test.upgrade != "" {
 				req.Header.Set("Connection", "Upgrade")
 				req.Header.Set("Upgrade", test.upgrade)
@@ -128,7 +132,7 @@ func TestWebSocket(t *testing.T) {
 				req.Header.Set("Origin", test.origin)
 			}
 			if test.pass != "" {
-				req.Header.Set("Cookie", "ha_auth_pass_grafana="+test.pass)
+				req.Header.Set("Cookie", "ha_auth_pass_app="+test.pass)
 			}
 			req.Header.Set("X-authentik-email", "admin@example.com")
 			rw := httptest.NewRecorder()
@@ -155,7 +159,7 @@ func TestWebSocket(t *testing.T) {
 			if got := reached().Header.Get("Cookie"); got != "" {
 				t.Errorf("forwarded cookies = %q", got)
 			}
-			if reached().Host != "grafana.example.com" {
+			if reached().Host != "app.example.com" {
 				t.Errorf("host = %q", reached().Host)
 			}
 		})
@@ -167,6 +171,7 @@ func TestEndpointNeedsModule(t *testing.T) {
 	config.VerificationEndpoint = "http://home-assistant"
 	config.SourceHost = "https://a"
 	config.DestinationHost = "https://b"
+	config.DestinationHeader = "X-User-Email"
 	if _, err := New(context.Background(), nil, config, "test"); err == nil {
 		t.Error("expected an error")
 	}
@@ -185,9 +190,10 @@ func newCountingMiddleware(t *testing.T, check http.HandlerFunc) (*PassMiddlewar
 	t.Cleanup(verify.Close)
 
 	config := CreateConfig()
-	config.VerificationEndpoint = verify.URL + "/api/auth_verify/grafana"
-	config.SourceHost = "https://grafana.ha.example.com"
-	config.DestinationHost = "https://grafana.example.com"
+	config.VerificationEndpoint = verify.URL + "/api/auth_verify/app"
+	config.SourceHost = "https://app.ha.example.com"
+	config.DestinationHost = "https://app.example.com"
+	config.DestinationHeader = "X-authentik-email"
 	next := http.HandlerFunc(func(rw http.ResponseWriter, req *http.Request) {
 		// Each pass must keep its own email
 		want := req.Header.Get("X-Want-Email")
@@ -201,8 +207,8 @@ func newCountingMiddleware(t *testing.T, check http.HandlerFunc) (*PassMiddlewar
 	}
 
 	return handler.(*PassMiddleware), checks, func(pass string) int {
-		req := httptest.NewRequest(http.MethodGet, "https://grafana.ha.example.com/", nil)
-		req.Header.Set("Cookie", "ha_auth_pass_grafana="+pass)
+		req := httptest.NewRequest(http.MethodGet, "https://app.ha.example.com/", nil)
+		req.Header.Set("Cookie", "ha_auth_pass_app="+pass)
 		req.Header.Set("X-Want-Email", pass+"@example.com")
 		rw := httptest.NewRecorder()
 		handler.ServeHTTP(rw, req)
@@ -354,10 +360,10 @@ func TestErrorPages(t *testing.T) {
 
 			middleware, _, _ := newCountingMiddleware(t, test.check)
 			if test.check == nil {
-				middleware.verificationEndpoint = "http://127.0.0.1:1/api/auth_verify/grafana"
+				middleware.verificationEndpoint = "http://127.0.0.1:1/api/auth_verify/app"
 			}
-			req := httptest.NewRequest(http.MethodGet, "https://grafana.ha.example.com/", nil)
-			req.Header.Set("Cookie", "ha_auth_pass_grafana=the-pass")
+			req := httptest.NewRequest(http.MethodGet, "https://app.ha.example.com/", nil)
+			req.Header.Set("Cookie", "ha_auth_pass_app=the-pass")
 			rw := httptest.NewRecorder()
 			middleware.ServeHTTP(rw, req)
 
@@ -386,8 +392,8 @@ func TestIdentityHeadersAreRemoved(t *testing.T) {
 	}
 
 	handler, reached := newTestMiddleware(t)
-	req := httptest.NewRequest(http.MethodGet, "https://grafana.ha.example.com/", nil)
-	req.Header.Set("Cookie", "ha_auth_pass_grafana="+goodPass)
+	req := httptest.NewRequest(http.MethodGet, "https://app.ha.example.com/", nil)
+	req.Header.Set("Cookie", "ha_auth_pass_app="+goodPass)
 	for _, name := range append(append([]string{}, removed...), kept...) {
 		req.Header[name] = []string{"client"} // As sent, without changing the case
 	}
@@ -408,5 +414,58 @@ func TestIdentityHeadersAreRemoved(t *testing.T) {
 	}
 	if got := reached().Header.Get("X-authentik-email"); got != "viewer@example.com" {
 		t.Errorf("email header = %q", got)
+	}
+}
+
+func TestHeaderSettings(t *testing.T) {
+	handler, reached := newTestMiddleware(t, func(config *Config) {
+		config.DestinationHeader = "X-User-Email"
+		config.KeepHeaders = []string{"authorization", "X-Forwarded-*", "X-User-Email", "X-Both"}
+		config.RemoveHeaders = []string{"X-Tenant", "X-Custom-*", "X-Both"}
+	})
+	removed := []string{"X-Tenant", "x_tenant", "X-Custom-Role", "X-Both", "X_User_Email", "x-user-email", "Role", "X-Authentik-Email"}
+	kept := []string{"Authorization", "X-Forwarded-User", "X-Forwarded-Email", "X-Tenant-Name", "Accept"}
+
+	req := httptest.NewRequest(http.MethodGet, "https://app.ha.example.com/", nil)
+	req.Header.Set("Cookie", "ha_auth_pass_app="+goodPass)
+	for _, name := range append(append([]string{}, removed...), kept...) {
+		req.Header[name] = []string{"client"}
+	}
+	handler.ServeHTTP(httptest.NewRecorder(), req)
+	if reached() == nil {
+		t.Fatal("expected the request to be allowed")
+	}
+
+	for _, name := range removed {
+		if _, ok := reached().Header[name]; ok {
+			t.Errorf("%s reached the target app", name)
+		}
+	}
+	for _, name := range kept {
+		if _, ok := reached().Header[name]; !ok {
+			t.Errorf("%s was removed", name)
+		}
+	}
+	if got := reached().Header.Get("X-User-Email"); got != "viewer@example.com" {
+		t.Errorf("email header = %q", got)
+	}
+}
+
+func TestInvalidHeaderSettings(t *testing.T) {
+	tests := map[string]func(*Config){
+		"destinationHeader": func(c *Config) { c.DestinationHeader = "" },
+		"keepHeaders":       func(c *Config) { c.KeepHeaders = []string{"*"} },
+		"removeHeaders":     func(c *Config) { c.RemoveHeaders = []string{"X-*-User"} },
+	}
+	for setting, change := range tests {
+		config := CreateConfig()
+		config.VerificationEndpoint = "http://home-assistant/api/auth_verify/app"
+		config.SourceHost = "https://a"
+		config.DestinationHost = "https://b"
+		config.DestinationHeader = "X-User-Email"
+		change(config)
+		if _, err := New(context.Background(), nil, config, "test"); err == nil || !strings.Contains(err.Error(), setting) {
+			t.Errorf("%s: error = %v", setting, err)
+		}
 	}
 }
