@@ -1,10 +1,18 @@
 package ha_auth_bridge
 
 import (
+	"bytes"
 	"context"
+	"fmt"
+	"log"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 )
 
 const goodPass = "good-pass"
@@ -161,5 +169,244 @@ func TestEndpointNeedsModule(t *testing.T) {
 	config.DestinationHost = "https://b"
 	if _, err := New(context.Background(), nil, config, "test"); err == nil {
 		t.Error("expected an error")
+	}
+}
+
+// newCountingMiddleware returns the middleware, how often it asked for a check, and a
+// function that sends it a request with the given pass and returns the status.
+func newCountingMiddleware(t *testing.T, check http.HandlerFunc) (*PassMiddleware, *int32, func(string) int) {
+	t.Helper()
+
+	checks := new(int32)
+	verify := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, req *http.Request) {
+		atomic.AddInt32(checks, 1)
+		check(rw, req)
+	}))
+	t.Cleanup(verify.Close)
+
+	config := CreateConfig()
+	config.VerificationEndpoint = verify.URL + "/api/auth_verify/grafana"
+	config.SourceHost = "https://grafana.ha.example.com"
+	config.DestinationHost = "https://grafana.example.com"
+	next := http.HandlerFunc(func(rw http.ResponseWriter, req *http.Request) {
+		// Each pass must keep its own email
+		want := req.Header.Get("X-Want-Email")
+		if got := req.Header.Get("X-authentik-email"); got != want {
+			t.Errorf("email header = %q, want %q", got, want)
+		}
+	})
+	handler, err := New(context.Background(), next, config, "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	return handler.(*PassMiddleware), checks, func(pass string) int {
+		req := httptest.NewRequest(http.MethodGet, "https://grafana.ha.example.com/", nil)
+		req.Header.Set("Cookie", "ha_auth_pass_grafana="+pass)
+		req.Header.Set("X-Want-Email", pass+"@example.com")
+		rw := httptest.NewRecorder()
+		handler.ServeHTTP(rw, req)
+		return rw.Code
+	}
+}
+
+func allowPass(rw http.ResponseWriter, req *http.Request) {
+	_, _ = fmt.Fprintf(rw, `{"email":"%s@example.com"}`, req.Header.Get(passHeader))
+}
+
+func TestValidPassIsRemembered(t *testing.T) {
+	var revoked int32
+	middleware, checks, send := newCountingMiddleware(t, func(rw http.ResponseWriter, req *http.Request) {
+		if atomic.LoadInt32(&revoked) == 1 {
+			rw.WriteHeader(http.StatusForbidden)
+			return
+		}
+		allowPass(rw, req)
+	})
+
+	for i := 0; i < 3; i++ {
+		for _, pass := range []string{"a", "b"} {
+			if code := send(pass); code != http.StatusOK {
+				t.Fatalf("status = %d", code)
+			}
+		}
+	}
+	if got := atomic.LoadInt32(checks); got != 2 {
+		t.Errorf("checks = %d, want one for each pass", got)
+	}
+	// Use must not extend how long a pass is remembered
+	if left := time.Until(middleware.remembered["a"].until); left > rememberFor {
+		t.Errorf("remembered for %s", left)
+	}
+
+	// Once the time is up, a pass that is no longer valid is refused
+	atomic.StoreInt32(&revoked, 1)
+	middleware.remembered["a"] = rememberedPass{email: "a@example.com", until: time.Now()}
+	if code := send("a"); code != http.StatusUnauthorized {
+		t.Errorf("status = %d after the pass was revoked", code)
+	}
+}
+
+func TestRefusedPassIsNotRemembered(t *testing.T) {
+	middleware, checks, send := newCountingMiddleware(t, func(rw http.ResponseWriter, _ *http.Request) {
+		rw.WriteHeader(http.StatusForbidden)
+	})
+	for i := 0; i < 3; i++ {
+		if code := send("bad"); code != http.StatusUnauthorized {
+			t.Fatalf("status = %d", code)
+		}
+	}
+	if got := atomic.LoadInt32(checks); got != 3 {
+		t.Errorf("checks = %d, want 3", got)
+	}
+	if len(middleware.remembered) != 0 {
+		t.Error("a refused pass was remembered")
+	}
+}
+
+func TestRememberedPassesAreLimited(t *testing.T) {
+	middleware, _, send := newCountingMiddleware(t, allowPass)
+	for i := 0; i < maxRemembered; i++ {
+		middleware.remember(fmt.Sprintf("old%d", i), "x")
+	}
+
+	// When full, a new pass still works but is not kept
+	if code := send("new"); code != http.StatusOK {
+		t.Fatalf("status = %d", code)
+	}
+	if got := len(middleware.remembered); got != maxRemembered {
+		t.Errorf("remembered = %d", got)
+	}
+
+	// Old passes make room
+	for key := range middleware.remembered {
+		middleware.remembered[key] = rememberedPass{until: time.Now()}
+	}
+	if code := send("new"); code != http.StatusOK {
+		t.Fatalf("status = %d", code)
+	}
+	if got := len(middleware.remembered); got != 1 {
+		t.Errorf("remembered = %d, want only the new pass", got)
+	}
+}
+
+func TestSlowHomeAssistant(t *testing.T) {
+	release := make(chan struct{})
+	middleware, _, send := newCountingMiddleware(t, func(http.ResponseWriter, *http.Request) { <-release })
+	defer close(release)
+	if middleware.client.Timeout != verifyTimeout {
+		t.Errorf("timeout = %s", middleware.client.Timeout)
+	}
+
+	middleware.client.Timeout = 50 * time.Millisecond
+	start := time.Now()
+	if code := send("a"); code != http.StatusServiceUnavailable {
+		t.Errorf("status = %d", code)
+	}
+	if took := time.Since(start); took > 2*time.Second {
+		t.Errorf("the request waited %s", took)
+	}
+	if len(middleware.remembered) != 0 {
+		t.Error("an unchecked pass was remembered")
+	}
+}
+
+func TestConcurrentRequests(t *testing.T) {
+	_, _, send := newCountingMiddleware(t, allowPass)
+	var wg sync.WaitGroup
+	for i := 0; i < 100; i++ {
+		wg.Add(1)
+		go func(pass string) {
+			defer wg.Done()
+			if code := send(pass); code != http.StatusOK {
+				t.Errorf("status = %d", code)
+			}
+		}(fmt.Sprintf("p%d", i%5))
+	}
+	wg.Wait()
+}
+
+func TestErrorPages(t *testing.T) {
+	const secret = "internal detail"
+	reply := func(status int) http.HandlerFunc {
+		return func(rw http.ResponseWriter, _ *http.Request) {
+			rw.WriteHeader(status)
+			_, _ = rw.Write([]byte(secret))
+		}
+	}
+	tests := []struct {
+		name   string
+		check  http.HandlerFunc // nil means that Home Assistant cannot be reached
+		status int
+		body   string
+		logged string
+	}{
+		{"refused", reply(403), 401, "Unauthorized: Invalid or expired pass", secret},
+		{"Home Assistant error", reply(500), 503, "Service Unavailable: Unable to check the Home Assistant login", secret},
+		{"unusable answer", reply(200), 503, "Service Unavailable: Unable to check the Home Assistant login", "decode"},
+		{"unreachable", nil, 503, "Service Unavailable: Unable to check the Home Assistant login", "127.0.0.1"},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			var logged bytes.Buffer
+			log.SetOutput(&logged)
+			defer log.SetOutput(os.Stderr)
+
+			middleware, _, _ := newCountingMiddleware(t, test.check)
+			if test.check == nil {
+				middleware.verificationEndpoint = "http://127.0.0.1:1/api/auth_verify/grafana"
+			}
+			req := httptest.NewRequest(http.MethodGet, "https://grafana.ha.example.com/", nil)
+			req.Header.Set("Cookie", "ha_auth_pass_grafana=the-pass")
+			rw := httptest.NewRecorder()
+			middleware.ServeHTTP(rw, req)
+
+			if rw.Code != test.status || strings.TrimSpace(rw.Body.String()) != test.body {
+				t.Errorf("got %d %q", rw.Code, rw.Body.String())
+			}
+			if !strings.Contains(logged.String(), test.logged) {
+				t.Errorf("log = %q", logged.String())
+			}
+			if strings.Contains(logged.String(), "the-pass") {
+				t.Error("the pass was logged")
+			}
+		})
+	}
+}
+
+func TestIdentityHeadersAreRemoved(t *testing.T) {
+	removed := []string{
+		"Authorization", "Proxy-Authorization", "Role", "Groups", "Email", "X-Authentik-Groups",
+		"X-authentik-email", "X_authentik_email", "X-WEBAUTH-USER", "X-Webauth-Role", "Remote-User",
+		"X-Forwarded-User", "X-JWT-Assertion", "X-Grafana-Id", "X-Access-Token",
+	}
+	kept := []string{
+		"Accept", "Origin", "User-Agent", "X-Forwarded-For", "X-Forwarded-Proto", "X-Grafana-Org-Id",
+		"X-Grafana-Device-Id", "X-Panel-Id", "X-Dashboard-Uid", "Traceparent",
+	}
+
+	handler, reached := newTestMiddleware(t)
+	req := httptest.NewRequest(http.MethodGet, "https://grafana.ha.example.com/", nil)
+	req.Header.Set("Cookie", "ha_auth_pass_grafana="+goodPass)
+	for _, name := range append(append([]string{}, removed...), kept...) {
+		req.Header[name] = []string{"client"} // As sent, without changing the case
+	}
+	handler.ServeHTTP(httptest.NewRecorder(), req)
+	if reached() == nil {
+		t.Fatal("expected the request to be allowed")
+	}
+
+	for _, name := range removed {
+		if got := reached().Header[name]; len(got) != 0 && got[0] == "client" {
+			t.Errorf("%s reached the target app", name)
+		}
+	}
+	for _, name := range kept {
+		if got := reached().Header[name]; len(got) != 1 {
+			t.Errorf("%s was removed", name)
+		}
+	}
+	if got := reached().Header.Get("X-authentik-email"); got != "viewer@example.com" {
+		t.Errorf("email header = %q", got)
 	}
 }

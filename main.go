@@ -3,12 +3,16 @@ package ha_auth_bridge
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"net/url"
 	"path"
 	"strings"
+	"sync"
+	"time"
 )
 
 const (
@@ -18,7 +22,48 @@ const (
 	legacyTokenCookie = "haatc"
 	// passHeader carries the pass to the verification endpoint.
 	passHeader = "X-Auth-Verify-Pass"
+
+	// verifyTimeout is how long a request waits for Home Assistant to check its pass.
+	verifyTimeout = 5 * time.Second
+	// rememberFor is how long a valid pass is accepted without asking Home Assistant
+	// again. A user who logs out can keep access for this long.
+	rememberFor = 5 * time.Second
+	// maxRemembered limits how many valid passes are held in memory.
+	maxRemembered = 1000
 )
+
+// errRefused means Home Assistant answered that the pass is not valid.
+var errRefused = errors.New("pass refused")
+
+// identityHeaders are the headers that sign-in proxies use to tell an app who the user
+// is, and those that carry a login of their own. Only this plugin may identify the user,
+// so they are removed from what the browser sends.
+var identityHeaders = map[string]bool{
+	"authorization":       true,
+	"proxy-authorization": true,
+	"x-access-token":      true,
+	"x-grafana-id":        true,
+	"x-jwt-assertion":     true,
+
+	"email":    true,
+	"group":    true,
+	"groups":   true,
+	"login":    true,
+	"name":     true,
+	"role":     true,
+	"roles":    true,
+	"user":     true,
+	"username": true,
+
+	"x-forwarded-access-token":       true,
+	"x-forwarded-email":              true,
+	"x-forwarded-groups":             true,
+	"x-forwarded-preferred-username": true,
+	"x-forwarded-user":               true,
+}
+
+// identityHeaderPrefixes cover the sign-in proxies that use many headers.
+var identityHeaderPrefixes = []string{"remote-", "x-auth-request-", "x-authentik-", "x-webauth-"}
 
 // Config holds the plugin configuration.
 type Config struct {
@@ -38,6 +83,12 @@ func CreateConfig() *Config {
 	}
 }
 
+// rememberedPass is Home Assistant's answer for a valid pass.
+type rememberedPass struct {
+	email string
+	until time.Time
+}
+
 // PassMiddleware checks the pass issued by Home Assistant and injects the email.
 type PassMiddleware struct {
 	next                 http.Handler
@@ -47,6 +98,10 @@ type PassMiddleware struct {
 	destinationHeader    string
 	passCookie           string
 	name                 string
+	client               *http.Client
+
+	mu         sync.Mutex
+	remembered map[string]rememberedPass
 }
 
 // New creates a new PassMiddleware instance.
@@ -76,6 +131,8 @@ func New(ctx context.Context, next http.Handler, config *Config, name string) (h
 		destinationHeader:    config.DestinationHeader,
 		passCookie:           passCookiePrefix + module,
 		name:                 name,
+		client:               &http.Client{Timeout: verifyTimeout},
+		remembered:           make(map[string]rememberedPass),
 	}, nil
 }
 
@@ -87,11 +144,16 @@ func (b *PassMiddleware) ServeHTTP(rw http.ResponseWriter, req *http.Request) {
 		return
 	}
 
-	// Call the VerificationEndpoint
-	email, err := b.verifyPass(pass)
-	if err != nil {
-		http.Error(rw, err.Error(), http.StatusUnauthorized)
-		return
+	email, known := b.recall(pass)
+	if !known {
+		// Call the VerificationEndpoint
+		var err error
+		email, err = b.verifyPass(req.Context(), pass)
+		if err != nil {
+			b.refuse(rw, req, err)
+			return
+		}
+		b.remember(pass, email)
 	}
 
 	var destHeader string
@@ -101,6 +163,7 @@ func (b *PassMiddleware) ServeHTTP(rw http.ResponseWriter, req *http.Request) {
 		destHeader = "X-authentik-email"
 	}
 
+	removeIdentityHeaders(req.Header)
 	req.Header.Set(destHeader, email)
 
 	// Update the host if it matches the source host
@@ -128,6 +191,35 @@ func (b *PassMiddleware) ServeHTTP(rw http.ResponseWriter, req *http.Request) {
 
 	// Pass the request to the next handler
 	b.next.ServeHTTP(rw, req)
+}
+
+// refuse shows the visitor a plain message, and logs the reason for the administrator.
+func (b *PassMiddleware) refuse(rw http.ResponseWriter, req *http.Request, err error) {
+	if req.Context().Err() != nil {
+		return // The browser has gone, so nothing is wrong and nobody is waiting
+	}
+
+	log.Printf("%s: %v", b.name, err)
+	if errors.Is(err, errRefused) {
+		http.Error(rw, "Unauthorized: Invalid or expired pass", http.StatusUnauthorized)
+		return
+	}
+	http.Error(rw, "Service Unavailable: Unable to check the Home Assistant login", http.StatusServiceUnavailable)
+}
+
+// removeIdentityHeaders deletes the headers that could tell the target app who the user is.
+func removeIdentityHeaders(header http.Header) {
+	for key := range header {
+		// Some apps read X_Name and X-Name as the same header
+		name := strings.ReplaceAll(strings.ToLower(key), "_", "-")
+		remove := identityHeaders[name]
+		for _, prefix := range identityHeaderPrefixes {
+			remove = remove || strings.HasPrefix(name, prefix)
+		}
+		if remove {
+			delete(header, key)
+		}
+	}
 }
 
 // takePass returns the pass from the request's cookies. It removes every pass, and
@@ -161,25 +253,57 @@ func (b *PassMiddleware) takePass(req *http.Request) string {
 	return pass
 }
 
+// recall returns the email for a pass that was found valid in the last few seconds.
+func (b *PassMiddleware) recall(pass string) (string, bool) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	entry, ok := b.remembered[pass]
+	if !ok || !time.Now().Before(entry.until) {
+		return "", false
+	}
+	return entry.email, true
+}
+
+// remember keeps a valid pass for a few seconds, and drops those that are too old.
+// Refused passes are never kept, so made-up ones cannot fill the memory.
+func (b *PassMiddleware) remember(pass, email string) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	now := time.Now()
+	for key, entry := range b.remembered {
+		if !now.Before(entry.until) {
+			delete(b.remembered, key)
+		}
+	}
+	if len(b.remembered) < maxRemembered {
+		b.remembered[pass] = rememberedPass{email: email, until: now.Add(rememberFor)}
+	}
+}
+
 // verifyPass sends the pass to the VerificationEndpoint (GET) and extracts the email.
-func (b *PassMiddleware) verifyPass(pass string) (string, error) {
-	client := &http.Client{}
-	req, err := http.NewRequest("GET", b.verificationEndpoint, nil)
+func (b *PassMiddleware) verifyPass(ctx context.Context, pass string) (string, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, b.verificationEndpoint, nil)
 	if err != nil {
 		return "", fmt.Errorf("failed to create request: %w", err)
 	}
 
 	req.Header.Set(passHeader, pass)
 
-	resp, err := client.Do(req)
+	resp, err := b.client.Do(req)
 	if err != nil {
 		return "", fmt.Errorf("verification request failed: %w", err)
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(resp.Body)
-		return "", fmt.Errorf("verification failed with status code %d: %s", resp.StatusCode, string(body))
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 200))
+		err := fmt.Errorf("verification failed with status code %d: %q", resp.StatusCode, body)
+		if resp.StatusCode == http.StatusForbidden {
+			return "", fmt.Errorf("%w: %v", errRefused, err)
+		}
+		return "", err
 	}
 
 	var responseData struct {

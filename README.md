@@ -18,11 +18,11 @@ Traefik needs the plugin files at the repo root, and Home Assistant needs the in
 
 1. The card asks the integration for a pass, using the user's normal Home Assistant login, and shows the target app in an iframe.
 2. The integration creates a random pass for one module, valid for 10 minutes. Home Assistant sets it as the `ha_auth_pass_<module>` cookie, which is `HttpOnly`, `Secure` and `SameSite=Strict`. The card renews it every 5 minutes while the dashboard is open.
-3. The middleware takes the pass out of each request and sends it to the integration. The target app never receives it.
+3. The middleware takes the pass out of each request and sends it to the integration. The target app never receives it. A valid pass is remembered for 5 seconds, so that a busy page does not ask Home Assistant for every request.
 4. The integration checks that the caller is in the trusted subnet and that the pass is valid, then returns the email address configured for the module.
 5. The middleware passes that email address to the target app in a request header.
 
-A pass is not a Home Assistant token and cannot be used to sign in to Home Assistant. It stops working when its user logs out or is disabled, and when Home Assistant restarts. Open dashboards then fetch a new one and reload their panels. An invalid pass does not count as a failed Home Assistant login.
+A pass is not a Home Assistant token and cannot be used to sign in to Home Assistant. It stops working within 5 seconds of its user logging out or being disabled, or of Home Assistant restarting. Open dashboards then fetch a new one and reload their panels. An invalid pass does not count as a failed Home Assistant login.
 
 The email address is set per module, so every Home Assistant user reaches the target app as the same account.
 
@@ -92,6 +92,10 @@ spec:
 ```
 
 The last part of `verificationEndpoint` is the module name, which also selects the cookie to read.
+
+If Home Assistant cannot be reached or does not answer within 5 seconds, the request is refused with status 503. Visitors see a plain message, and the reason is in Traefik's log.
+
+Headers from the browser that could identify a user to the target app are removed, such as `Authorization`, `Role` and `X-authentik-*`. API tokens therefore do not work through this middleware.
 
 ## History
 
