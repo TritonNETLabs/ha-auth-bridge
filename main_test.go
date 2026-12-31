@@ -90,6 +90,70 @@ func TestCookies(t *testing.T) {
 	}
 }
 
+func TestWebSocket(t *testing.T) {
+	tests := []struct {
+		name    string
+		pass    string
+		upgrade string
+		origin  string
+		allowed bool
+		want    string
+	}{
+		{"own origin", goodPass, "websocket", "https://grafana.ha.example.com", true, "https://grafana.example.com"},
+		{"upgrade in another case", goodPass, "WebSocket", "https://grafana.ha.example.com", true, "https://grafana.example.com"},
+		{"another site's origin is kept", goodPass, "websocket", "https://evil.example", true, "https://evil.example"},
+		{"no origin", goodPass, "websocket", "", true, ""},
+		{"not a WebSocket", goodPass, "", "https://grafana.ha.example.com", true, "https://grafana.ha.example.com"},
+		{"wrong pass", "bad", "websocket", "https://grafana.ha.example.com", false, ""},
+		{"no pass", "", "websocket", "https://grafana.ha.example.com", false, ""},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			handler, reached := newTestMiddleware(t)
+			req := httptest.NewRequest(http.MethodGet, "https://grafana.ha.example.com/api/live/ws", nil)
+			if test.upgrade != "" {
+				req.Header.Set("Connection", "Upgrade")
+				req.Header.Set("Upgrade", test.upgrade)
+			}
+			if test.origin != "" {
+				req.Header.Set("Origin", test.origin)
+			}
+			if test.pass != "" {
+				req.Header.Set("Cookie", "ha_auth_pass_grafana="+test.pass)
+			}
+			req.Header.Set("X-authentik-email", "admin@example.com")
+			rw := httptest.NewRecorder()
+			handler.ServeHTTP(rw, req)
+
+			if !test.allowed {
+				if rw.Code != http.StatusUnauthorized || reached() != nil {
+					t.Fatalf("expected the request to be refused, got status %d", rw.Code)
+				}
+				return
+			}
+			if reached() == nil {
+				t.Fatalf("expected the request to reach the target app, got status %d", rw.Code)
+			}
+			if got := reached().Header.Get("Origin"); got != test.want {
+				t.Errorf("origin = %q, want %q", got, test.want)
+			}
+			if got := reached().Header.Get("Upgrade"); got != test.upgrade {
+				t.Errorf("upgrade = %q, want %q", got, test.upgrade)
+			}
+			if got := reached().Header.Get("X-authentik-email"); got != "viewer@example.com" {
+				t.Errorf("email header = %q", got)
+			}
+			if got := reached().Header.Get("Cookie"); got != "" {
+				t.Errorf("forwarded cookies = %q", got)
+			}
+			if reached().Host != "grafana.example.com" {
+				t.Errorf("host = %q", reached().Host)
+			}
+		})
+	}
+}
+
 func TestEndpointNeedsModule(t *testing.T) {
 	config := CreateConfig()
 	config.VerificationEndpoint = "http://home-assistant"

@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"net/http/httputil"
 	"net/url"
 	"path"
 	"strings"
@@ -82,12 +81,6 @@ func New(ctx context.Context, next http.Handler, config *Config, name string) (h
 
 // ServeHTTP processes the HTTP request.
 func (b *PassMiddleware) ServeHTTP(rw http.ResponseWriter, req *http.Request) {
-	// Check if the request is a WebSocket connection
-	if req.Header.Get("Upgrade") == "websocket" {
-		b.handleWebSocket(rw, req)
-		return
-	}
-
 	pass := b.takePass(req)
 	if pass == "" {
 		http.Error(rw, "Unauthorized: Missing pass", http.StatusUnauthorized)
@@ -124,45 +117,17 @@ func (b *PassMiddleware) ServeHTTP(rw http.ResponseWriter, req *http.Request) {
 
 	if req.Host == sourceURL.Host {
 		req.Host = destinationURL.Host
+
+		// Apps such as Grafana refuse a WebSocket whose Origin differs from the Host.
+		// Only the source host's own origin is changed, so other sites stay refused.
+		if strings.EqualFold(req.Header.Get("Upgrade"), "websocket") &&
+			strings.EqualFold(req.Header.Get("Origin"), sourceURL.Scheme+"://"+sourceURL.Host) {
+			req.Header.Set("Origin", destinationURL.Scheme+"://"+destinationURL.Host)
+		}
 	}
 
 	// Pass the request to the next handler
 	b.next.ServeHTTP(rw, req)
-}
-
-// handleWebSocket handles WebSocket connections.
-func (b *PassMiddleware) handleWebSocket(rw http.ResponseWriter, req *http.Request) {
-	// Verify the pass as in the standard request
-	pass := b.takePass(req)
-	if pass == "" {
-		http.Error(rw, "Unauthorized: Missing pass", http.StatusUnauthorized)
-		return
-	}
-
-	email, err := b.verifyPass(pass)
-	if err != nil {
-		http.Error(rw, err.Error(), http.StatusUnauthorized)
-		return
-	}
-
-	var destHeader string
-	if b.destinationHeader != "" {
-		destHeader = b.destinationHeader
-	} else {
-		destHeader = "X-authentik-email"
-	}
-
-	req.Header.Set(destHeader, email)
-
-	// Perform WebSocket proxying
-	proxy := httputil.ReverseProxy{
-		Director: func(r *http.Request) {
-			if r.Host == b.sourceHost {
-				r.Host = b.destinationHost
-			}
-		},
-	}
-	proxy.ServeHTTP(rw, req)
 }
 
 // takePass returns the pass from the request's cookies. It removes every pass, and
