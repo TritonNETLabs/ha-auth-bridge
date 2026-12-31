@@ -2,8 +2,9 @@
     "domain": "auth_verify",
     "name": "Home Assistant Auth Verify",
     "version": "1.0",
-    "dependencies": [],
+    "dependencies": ["http"],
     "codeowners": ["@tritonNET"],
     "requirements": ["aiohttp"],
-    "documentation": "https://www.tritonnet.nz"
+    "documentation": "https://github.com/TritonNETLabs/ha-auth-bridge",
+    "issue_tracker": "https://github.com/TritonNETLabs/ha-auth-bridge/issues"
 }

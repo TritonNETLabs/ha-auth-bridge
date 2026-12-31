@@ -1,6 +1,6 @@
 displayName: Home Assistant Authentication Middleware
 type: middleware
-import: github.com/TritonNET/ha-auth-middleware
+import: github.com/TritonNETLabs/ha-auth-bridge
 summary: Home Assistant Authentication Middleware
 
 # Medias associated to the plugin (optional)

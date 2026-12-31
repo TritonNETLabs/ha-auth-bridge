@@ -1,11 +1,10 @@
-package ha_auth_middleware
+package ha_auth_bridge
 
 import (
 	"context"
 	"encoding/json"
 	"fmt"
 	"io"
-	"log"
 	"net/http"
 	"net/http/httputil"
 	"net/url"
