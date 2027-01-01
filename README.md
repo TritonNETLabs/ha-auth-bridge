@@ -10,9 +10,6 @@
 
 **Show another web app inside a Home Assistant dashboard, without a second login.**
 
-> [!WARNING]
-> This project is still in development and not yet ready for production use.
-
 ## What is it?
 
 Many self-hosted apps have their own login, so embedding one in a Home Assistant dashboard shows a login page instead of the app. ha-auth-bridge lets the Home Assistant login open the app too.
