@@ -28,31 +28,10 @@ Please read [Security and limits](#security-and-limits) before you use it. In pa
 
 ## How it works
 
-```mermaid
-flowchart LR
-    subgraph browser["Browser, on a Home Assistant dashboard"]
-        card["<b>Card</b><br/>ha-auth-card"]
-        frame["App in an iframe"]
-        card -- "shows" --> frame
-    end
-
-    subgraph ha["Home Assistant"]
-        verify["<b>Integration</b><br/>auth_verify"]
-    end
-
-    subgraph traefik["Traefik"]
-        plugin["<b>Plugin</b><br/>ha-auth-middleware"]
-    end
-
-    app["<b>Your app</b><br/>such as Grafana"]
-
-    card -- "1. Asks for a pass" --> verify
-    verify -- "2. Sets the pass cookie" --> card
-    frame -- "3. Request with the pass" --> plugin
-    plugin -- "4. Is this pass valid?" --> verify
-    verify -- "5. Yes, and the email" --> plugin
-    plugin -- "6. Request with the email,<br/>without the pass" --> app
-```
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/how-it-works-dark.svg">
+  <img src="docs/how-it-works-light.svg" width="830" alt="The dashboard card gets a pass from Home Assistant, then opens the app through Traefik with that pass. Traefik checks the pass with Home Assistant, then signs in to the app with an email address and without the pass.">
+</picture>
 
 The bridge has three parts, and all of them are needed:
 
@@ -65,30 +44,12 @@ The bridge has three parts, and all of them are needed:
 <details>
 <summary>The same steps in detail</summary>
 
-```mermaid
-sequenceDiagram
-    participant C as Card
-    participant H as Integration
-    participant T as Plugin
-    participant A as App
+1. The card asks Home Assistant for a pass, using the user's login: `POST /api/auth_verify/myapp/pass`. Home Assistant sets it as the cookie `ha_auth_pass_myapp`, which is valid for 10 minutes. The card renews it every 5 minutes while the dashboard is open.
+2. The card shows the app in an iframe, and the browser sends the cookie with each request.
+3. The plugin asks Home Assistant whether the pass is valid: `GET /api/auth_verify/myapp`. Home Assistant answers with the email address set for the module. The plugin remembers a valid pass for 5 seconds, so it does not ask for every request.
+4. The plugin removes the pass and any [identity headers](#identity-headers), adds the email address in the header you chose, and sends the request to the app.
 
-    C->>H: POST /api/auth_verify/myapp/pass, with the user's login
-    H-->>C: Cookie ha_auth_pass_myapp, valid for 10 minutes
-    Note over C: Opens the app in an iframe
-
-    C->>T: Request to myapp.ha.example.com, with the cookie
-    opt Pass not checked in the last 5 seconds
-        T->>H: GET /api/auth_verify/myapp, with the pass
-        H-->>T: viewer@example.com
-    end
-    Note over T: Removes the pass and any identity headers
-    T->>A: Request with X-User-Email: viewer@example.com
-    A-->>C: Page, signed in as that user
-
-    loop Every 5 minutes while the dashboard is open
-        C->>H: Asks for a new pass
-    end
-```
+Also good to know:
 
 - Each embedded app is a **module**. A pass is a random string that works for one module only.
 - The cookie is `HttpOnly`, `Secure` and `SameSite=Strict`, so scripts on a page cannot read it.
