@@ -1,6 +1,18 @@
 name: Release ha-auth-bridge
 
+# The title of each run in the Actions list
+run-name: >-
+  ${{ github.event_name == 'push'
+  && format('Push by {0}: {1}', github.actor, github.event.head_commit.message)
+  || format('Manual run by {0} on {1}', github.actor, github.ref_name) }}
+
+# Every push to master publishes a patch release. The tag that a release creates does not
+# start another run, because only pushes to the master branch count.
+# To push without a release, put [skip ci] in the commit message.
 on:
+  push:
+    branches:
+      - master
   workflow_dispatch:
 
 # The first two parts of the version. Change them here before a minor or major release.
@@ -9,33 +21,147 @@ env:
   MAJOR: 3
   MINOR: 0
 
+# One run at a time, so that two pushes never get the same version. The others wait their turn.
+concurrency:
+  group: release
+  queue: max
+
 permissions:
-  contents: write
+  contents: read
 
 jobs:
-  release:
+  version:
+    name: Work out the version
     runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
+      version: ${{ steps.version.outputs.version }}
+      previous: ${{ steps.version.outputs.previous }}
     steps:
-      - name: Checkout Code
-        uses: actions/checkout@v4
+      - name: Check out the code with all tags
+        uses: actions/checkout@v7
         with:
-          fetch-depth: 0 # Fetches full git history and tags
+          fetch-depth: 0
 
-      - name: Calculate Next Version
+      - name: Work out the next version
         id: version
         run: |
-          # The highest patch number already released for this major and minor version.
+          if [ "$GITHUB_REF" != "refs/heads/master" ]; then
+            echo "::error::Releases are only made from master, and this run is on ${GITHUB_REF_NAME}."
+            exit 1
+          fi
+
+          # The highest version released so far.
           # Tags from the old repos start with their repo name, so they do not match.
+          PREVIOUS=$(git tag -l "v*" | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n 1)
+
+          # The highest patch number already released for this major and minor version
           LAST_PATCH=$(git tag -l "v${MAJOR}.${MINOR}.*" | sed -nE 's/^v[0-9]+\.[0-9]+\.([0-9]+)$/\1/p' | sort -n | tail -n 1)
           VERSION="${MAJOR}.${MINOR}.$((${LAST_PATCH:--1} + 1))"
+          TAG="v${VERSION}"
 
-          echo "Next release version: v${VERSION}"
-          echo "VERSION=${VERSION}" >> "$GITHUB_OUTPUT"
-          echo "NEW_TAG=v${VERSION}" >> "$GITHUB_OUTPUT"
+          if [ "$(printf '%s\n' "$PREVIOUS" "$TAG" | sort -V | tail -n 1)" != "$TAG" ]; then
+            echo "::error::${TAG} is lower than ${PREVIOUS}, which is already released. Check MAJOR and MINOR in release.yml."
+            exit 1
+          fi
 
-      - name: Create Zip Archives
+          # Running an old run again must not publish old code as the newest version
+          if [ -n "$PREVIOUS" ] && [ "$(git rev-parse "${PREVIOUS}^{commit}")" != "$GITHUB_SHA" ] \
+            && git merge-base --is-ancestor "$GITHUB_SHA" "$PREVIOUS"; then
+            echo "::error::This commit is older than ${PREVIOUS}, which already contains it."
+            exit 1
+          fi
+
+          echo "Previous version: ${PREVIOUS:-none}"
+          echo "This version:     ${TAG}"
+          echo "::notice title=Version::Building ${TAG} (previous: ${PREVIOUS:-none})"
+          {
+            echo "tag=${TAG}"
+            echo "version=${VERSION}"
+            echo "previous=${PREVIOUS}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Describe this run
         env:
-          VERSION: ${{ steps.version.outputs.VERSION }}
+          TAG: ${{ steps.version.outputs.tag }}
+          PREVIOUS: ${{ steps.version.outputs.previous }}
+        run: |
+          if [ "$GITHUB_EVENT_NAME" = "push" ]; then
+            TRIGGER="Push to ${GITHUB_REF_NAME} by ${GITHUB_ACTOR}"
+          else
+            TRIGGER="Started by hand by ${GITHUB_ACTOR}"
+          fi
+          if [ "$GITHUB_RUN_ATTEMPT" -gt 1 ]; then
+            TRIGGER="${TRIGGER}, run again by ${GITHUB_TRIGGERING_ACTOR} (attempt ${GITHUB_RUN_ATTEMPT})"
+          fi
+          REPO_URL="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}"
+
+          {
+            echo "## Building ${TAG}"
+            echo
+            echo "- **Trigger:** ${TRIGGER}"
+            echo "- **Commit:** [${GITHUB_SHA::7}](${REPO_URL}/commit/${GITHUB_SHA}) $(git log -1 --format=%s)"
+            echo "- **Previous version:** ${PREVIOUS:-none}"
+            echo "- **This version:** ${TAG} (\`MAJOR\` and \`MINOR\` are set in release.yml, and the patch number counts up)"
+            echo
+            echo "### Changes since ${PREVIOUS:-the start}"
+            echo
+            CHANGES=$(git log -n 50 --format='- %s (%h)' "${PREVIOUS:+${PREVIOUS}..}HEAD")
+            echo "${CHANGES:-None. This commit was already released.}"
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
+  check:
+    name: Check the code
+    needs: version
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out the code
+        uses: actions/checkout@v7
+
+      - name: Install Go
+        uses: actions/setup-go@v7
+        with:
+          go-version: stable
+          cache: false # The plugin has no dependencies to cache
+
+      - name: Test the Traefik plugin
+        run: |
+          go vet ./...
+          go test -v ./...
+
+      - name: Check the syntax of the integration and the card
+        run: |
+          python3 -m compileall -q custom_components/auth_verify
+          jq empty custom_components/auth_verify/manifest.json hacs.json
+          # Node only reads a file as a JavaScript module if it ends in .mjs
+          cp custom_components/auth_verify/frontend/ha_auth_card.js "$RUNNER_TEMP/card.mjs"
+          node --check "$RUNNER_TEMP/card.mjs"
+
+      - name: Say that nothing was released
+        if: failure()
+        env:
+          TAG: ${{ needs.version.outputs.tag }}
+        run: |
+          echo "## ${TAG} was not released" >> "$GITHUB_STEP_SUMMARY"
+          echo "A check failed, so nothing was published. The next push uses this version instead." >> "$GITHUB_STEP_SUMMARY"
+
+  release:
+    name: Build and publish ${{ needs.version.outputs.tag }}
+    needs: [version, check]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      TAG: ${{ needs.version.outputs.tag }}
+      VERSION: ${{ needs.version.outputs.version }}
+      PREVIOUS: ${{ needs.version.outputs.previous }}
+    steps:
+      - name: Check out the code with all tags
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Build auth_verify.zip (Home Assistant integration and card)
         run: |
           # Home Assistant shows the version from manifest.json, so set it to the release version
           MANIFEST=custom_components/auth_verify/manifest.json
@@ -45,24 +171,43 @@ jobs:
           # HACS extracts this zip straight into custom_components/auth_verify
           (cd custom_components/auth_verify && zip -r "$GITHUB_WORKSPACE/auth_verify.zip" .)
 
-          zip traefik-plugin.zip main.go go.mod .traefik.yml
+      - name: Build traefik-plugin.zip (Traefik plugin)
+        run: zip traefik-plugin.zip main.go go.mod .traefik.yml
 
-      - name: Create and Push Git Tag
+      - name: Write the release notes
         run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-          git tag ${{ steps.version.outputs.NEW_TAG }}
-          git push origin ${{ steps.version.outputs.NEW_TAG }}
+          {
+            echo "Use the integration and the Traefik plugin from the same release."
+            echo
+            echo "- \`auth_verify.zip\`: Home Assistant integration and card"
+            echo "- \`traefik-plugin.zip\`: Traefik plugin"
+            echo
+            echo "### Changes since ${PREVIOUS:-the start}"
+            echo
+            CHANGES=$(git log -n 50 --format='- %s (%h)' "${PREVIOUS:+${PREVIOUS}..}HEAD")
+            echo "${CHANGES:-No code changes.}"
+            if [ -n "$PREVIOUS" ]; then
+              echo
+              echo "**Full changelog:** ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/compare/${PREVIOUS}...${TAG}"
+            fi
+          } | tee "$RUNNER_TEMP/notes.md"
 
-      - name: Create GitHub Release
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: ${{ steps.version.outputs.NEW_TAG }}
-          name: ${{ steps.version.outputs.NEW_TAG }}
-          files: |
-            auth_verify.zip
-            traefik-plugin.zip
-          fail_on_unmatched_files: true
-          generate_release_notes: true
+      - name: Create the tag
+        run: |
+          git tag "$TAG"
+          git push origin "refs/tags/$TAG"
+
+      - name: Publish the GitHub release
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          URL=$(gh release create "$TAG" auth_verify.zip traefik-plugin.zip \
+            --verify-tag --title "$TAG" --notes-file "$RUNNER_TEMP/notes.md")
+          {
+            echo "## Released [${TAG}](${URL})"
+            echo
+            echo "| File | What it is | Size |"
+            echo "| --- | --- | --- |"
+            echo "| \`auth_verify.zip\` | Home Assistant integration and card | $(du -h auth_verify.zip | cut -f1) |"
+            echo "| \`traefik-plugin.zip\` | Traefik plugin | $(du -h traefik-plugin.zip | cut -f1) |"
+          } | tee -a "$GITHUB_STEP_SUMMARY"

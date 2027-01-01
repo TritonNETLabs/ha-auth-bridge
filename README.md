@@ -301,7 +301,7 @@ Traefik needs the plugin files at the repo root, and Home Assistant needs the in
 
 The `ha_auth_card.js` at the repo root only re-exports the card, so that existing jsDelivr imports keep working. It does not work when copied on its own.
 
-**Releases:** run the **Release ha-auth-bridge** workflow on GitHub. The major and minor version are `MAJOR` and `MINOR` at the top of [`release.yml`](.github/workflows/release.yml), and the patch version counts up by itself. The workflow writes the version into `manifest.json` inside the zip, so the `0.0.0` in the repo never needs changing.
+**Releases:** every push to `master` runs the tests and publishes a patch release. To push without one, put `[skip ci]` in the commit message. You can also run the **Release ha-auth-bridge** workflow by hand on GitHub. The major and minor version are `MAJOR` and `MINOR` at the top of [`release.yml`](.github/workflows/release.yml), and the patch version counts up by itself. The workflow writes the version into `manifest.json` inside the zip, so the `0.0.0` in the repo never needs changing.
 
 **History:** this repo combines `ha-auth-card`, `ha-auth-middleware` and `ha-auth-verify`. The unprefixed `v*` tags up to `v2.0.1` are card releases. The other two repos' tags are kept as `ha-auth-middleware/v*` and `ha-auth-verify/v*`.
 
